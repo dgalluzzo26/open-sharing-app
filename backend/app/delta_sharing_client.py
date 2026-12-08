@@ -130,7 +130,8 @@ class DeltaSharingClient:
         if resp.status_code == 401:
             raise ShareClientError("Unauthorized: check your bearer token or expiration time.", status_code=401)
         if resp.status_code == 403:
-            raise ShareClientError("Forbidden: token does not have access to this resource.", status_code=403)
+            detail = resp.text[:400] if resp.text else "Forbidden: token does not have access to this resource."
+            raise ShareClientError(f"Forbidden (403): {detail}", status_code=403)
         if resp.status_code == 404:
             raise ShareClientError(f"Resource not found: {path}", status_code=404)
         if resp.status_code >= 400:
