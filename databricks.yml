@@ -1,0 +1,18 @@
+bundle:
+  name: open-sharing-app
+
+variables:
+  app_name:
+    default: open-sharing-app
+
+resources:
+  apps:
+    open_sharing_app:
+      name: ${var.app_name}
+      description: "Open Sharing Explorer & CSV Download Queue"
+      source_code_path: .
+
+targets:
+  dev:
+    default: true
+    mode: development

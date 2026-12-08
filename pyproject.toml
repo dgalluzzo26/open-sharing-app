@@ -1,0 +1,16 @@
+[project]
+name = "open-sharing-app"
+version = "0.1.0"
+description = "Delta Sharing explorer and CSV download queue app for Databricks Apps"
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+pythonpath = ["."]
