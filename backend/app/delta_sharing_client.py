@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 import httpx
 
@@ -260,8 +260,15 @@ class DeltaSharingClient:
                 url = f.get("url")
                 if not url:
                     continue
-                resp = client.get(url)
-                resp.raise_for_status()
+                try:
+                    resp = client.get(url)
+                    resp.raise_for_status()
+                except httpx.HTTPError as exc:
+                    parsed = urlparse(url)
+                    raise ShareClientError(
+                        f"Failed to fetch shared Parquet file ({parsed.scheme}://{parsed.netloc}): {exc}",
+                        status_code=502,
+                    ) from exc
                 pq_table = pq.read_table(io.BytesIO(resp.content))
                 if not columns:
                     columns = [
