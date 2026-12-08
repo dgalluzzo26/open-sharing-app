@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import csv
-import io
 import json
+import math
+import tempfile
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Protocol
-from urllib.parse import unquote, urlparse
+from typing import Any, Iterator, Protocol
 
 import httpx
 
@@ -54,10 +55,19 @@ class ShareClient(Protocol):
 
 
 def _json_safe(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if value is None:
+        return None
+    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+        return None
+    if isinstance(value, (str, int, float, bool)):
         return value
-    if isinstance(value, (datetime, date)):
-        return value.isoformat()
+    if hasattr(value, "isoformat") and callable(value.isoformat):
+        try:
+            # pandas NaT raises ValueError on isoformat() or returns 'NaT'
+            iso = value.isoformat()
+            return None if iso == "NaT" else iso
+        except Exception:
+            return None
     if isinstance(value, Decimal):
         return float(value)
     if isinstance(value, bytes):
@@ -66,7 +76,14 @@ def _json_safe(value: Any) -> Any:
         return [_json_safe(v) for v in value]
     if isinstance(value, dict):
         return {str(k): _json_safe(v) for k, v in value.items()}
-    return str(value)
+    # Handle pandas NA / numpy scalars
+    if hasattr(value, "item") and callable(value.item):
+        try:
+            return _json_safe(value.item())
+        except Exception:
+            pass
+    text = str(value)
+    return None if text in ("NaT", "<NA>", "nan", "None") else text
 
 
 def _format_spark_type(raw_type: Any) -> str:
@@ -110,16 +127,34 @@ def _parse_schema_string(schema_str: str | None) -> list[TableColumn]:
 
 
 class DeltaSharingClient:
-    """Delta Sharing REST protocol client."""
+    """Delta Sharing client using the official delta-sharing Python library for native reads."""
 
     def __init__(self, endpoint: str, bearer_token: str, timeout: float = 60.0) -> None:
         self._endpoint = endpoint.rstrip("/")
+        self._bearer_token = bearer_token
         self._headers = {
             "Authorization": f"Bearer {bearer_token}",
             "Accept": "application/json",
             "delta-sharing-capabilities": "responseformat=delta;readerfeatures=deletionVectors,columnMapping",
         }
         self._timeout = timeout
+
+    @contextmanager
+    def _temp_profile(self) -> Iterator[Path]:
+        profile_data = {
+            "shareCredentialsVersion": 1,
+            "endpoint": self._endpoint,
+            "bearerToken": self._bearer_token,
+        }
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".share", encoding="utf-8", delete=False
+        ) as fh:
+            json.dump(profile_data, fh)
+            path = Path(fh.name)
+        try:
+            yield path
+        finally:
+            path.unlink(missing_ok=True)
 
     def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         url = f"{self._endpoint}{path}"
@@ -211,77 +246,38 @@ class DeltaSharingClient:
             description=meta.get("description"),
         )
 
-    def _query_files(
-        self, share: str, schema: str, table: str, limit_hint: int | None = None
-    ) -> tuple[list[TableColumn], list[dict[str, Any]], int | None]:
-        body: dict[str, Any] = {}
-        if limit_hint is not None:
-            body["limitHint"] = limit_hint
-        resp = self._request(
-            "POST",
-            f"/shares/{share}/schemas/{schema}/tables/{table}/query",
-            json=body,
-        )
-        version_header = resp.headers.get("Delta-Table-Version")
-        version = int(version_header) if version_header and version_header.isdigit() else None
-        columns: list[TableColumn] = []
-        files: list[dict[str, Any]] = []
-        for entry in self._parse_ndjson(resp.text):
-            if "metaData" in entry:
-                raw_meta = entry["metaData"]
-                meta = raw_meta.get("deltaMetadata", raw_meta) if isinstance(raw_meta, dict) else {}
-                columns = _parse_schema_string(meta.get("schemaString"))
-            elif "file" in entry:
-                raw_file = entry["file"]
-                if isinstance(raw_file, dict) and "url" in raw_file:
-                    files.append(raw_file)
-                elif isinstance(raw_file, dict) and "deltaSingleAction" in raw_file:
-                    add = raw_file["deltaSingleAction"].get("add")
-                    if isinstance(add, dict) and add.get("path"):
-                        raw_path = str(add["path"])
-                        url = raw_path if raw_path.startswith(("http://", "https://")) else unquote(raw_path)
-                        files.append({"url": url, "size": add.get("size")})
-        return columns, files, version
-
     def preview_table(
         self, share: str, schema: str, table: str, limit: int = 100
     ) -> TablePreviewResponse:
-        import pyarrow.parquet as pq
+        import delta_sharing
 
-        columns, files, version = self._query_files(share, schema, table, limit_hint=limit)
-        rows: list[dict[str, Any]] = []
-        truncated = False
+        meta: TableMetadata | None = None
+        try:
+            meta = self.get_table_metadata(share, schema, table)
+        except ShareClientError:
+            meta = None
 
-        with httpx.Client(timeout=self._timeout, follow_redirects=True) as client:
-            for f in files:
-                if len(rows) >= limit:
-                    truncated = True
-                    break
-                url = f.get("url")
-                if not url:
-                    continue
-                try:
-                    resp = client.get(url)
-                    resp.raise_for_status()
-                except httpx.HTTPError as exc:
-                    parsed = urlparse(url)
-                    raise ShareClientError(
-                        f"Failed to fetch shared Parquet file ({parsed.scheme}://{parsed.netloc}): {exc}",
-                        status_code=502,
-                    ) from exc
-                pq_table = pq.read_table(io.BytesIO(resp.content))
-                if not columns:
-                    columns = [
-                        TableColumn(name=field.name, type=str(field.type), nullable=field.nullable)
-                        for field in pq_table.schema
-                    ]
-                remaining = limit - len(rows)
-                if pq_table.num_rows > remaining:
-                    pq_table = pq_table.slice(0, remaining)
-                    truncated = True
-                for row in pq_table.to_pylist():
-                    rows.append({k: _json_safe(v) for k, v in row.items()})
+        try:
+            with self._temp_profile() as profile_path:
+                table_url = f"{profile_path}#{share}.{schema}.{table}"
+                # Request limit + 1 so we can accurately report whether results are truncated
+                df = delta_sharing.load_as_pandas(table_url, limit=limit + 1)
+        except Exception as exc:
+            raise ShareClientError(f"Delta Sharing read failed: {exc}", status_code=502) from exc
 
+        truncated = len(df) > limit
+        if truncated:
+            df = df.iloc[:limit]
+
+        columns = (
+            meta.columns
+            if meta and meta.columns
+            else [TableColumn(name=str(col), type=str(dtype), nullable=True) for col, dtype in df.dtypes.items()]
+        )
+        rows = [
+            {str(k): _json_safe(v) for k, v in rec.items()}
+            for rec in df.to_dict(orient="records")
+        ]
         return TablePreviewResponse(
             share=share,
             schema=schema,
@@ -290,7 +286,7 @@ class DeltaSharingClient:
             rows=rows,
             row_count=len(rows),
             truncated=truncated,
-            version=version,
+            version=meta.version if meta else None,
         )
 
     def export_table_csv(
@@ -304,55 +300,50 @@ class DeltaSharingClient:
         on_progress: ProgressCallback | None = None,
         is_cancelled: CancelCheck | None = None,
     ) -> tuple[int, int, int]:
-        import pyarrow.parquet as pq
+        import delta_sharing
 
-        columns, files, _ = self._query_files(share, schema, table, limit_hint=row_limit)
-        total_files = len(files)
-        rows_written = 0
-        files_processed = 0
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-        col_names = [c.name for c in columns]
-
         if on_progress:
-            on_progress(0, 0, total_files, 0)
+            on_progress(0, 0, 1, 0)
+        if is_cancelled and is_cancelled():
+            raise InterruptedError("Download cancelled by user")
+
+        try:
+            with self._temp_profile() as profile_path:
+                table_url = f"{profile_path}#{share}.{schema}.{table}"
+                df = delta_sharing.load_as_pandas(table_url, limit=row_limit)
+        except Exception as exc:
+            raise ShareClientError(f"Delta Sharing export failed: {exc}", status_code=502) from exc
+
+        if is_cancelled and is_cancelled():
+            raise InterruptedError("Download cancelled by user")
+
+        total_rows = len(df)
+        chunk_size = 5000
+        total_chunks = max(1, (total_rows + chunk_size - 1) // chunk_size)
+        rows_written = 0
+        chunks_done = 0
+        col_names = [str(c) for c in df.columns]
 
         with dest_path.open("w", newline="", encoding="utf-8") as fh:
-            writer: csv.writer | None = None
-            if col_names:
-                writer = csv.writer(fh)
-                writer.writerow(col_names)
-
-            with httpx.Client(timeout=120.0, follow_redirects=True) as client:
-                for f in files:
-                    if is_cancelled and is_cancelled():
-                        raise InterruptedError("Download cancelled by user")
-                    if row_limit is not None and rows_written >= row_limit:
-                        break
-                    url = f.get("url")
-                    if not url:
-                        files_processed += 1
-                        continue
-                    resp = client.get(url)
-                    resp.raise_for_status()
-                    pq_table = pq.read_table(io.BytesIO(resp.content))
-                    if writer is None:
-                        col_names = list(pq_table.column_names)
-                        writer = csv.writer(fh)
-                        writer.writerow(col_names)
-                    if row_limit is not None:
-                        remaining = row_limit - rows_written
-                        if pq_table.num_rows > remaining:
-                            pq_table = pq_table.slice(0, remaining)
-                    for row in pq_table.to_pylist():
-                        writer.writerow([_json_safe(row.get(c, "")) for c in col_names])
-                        rows_written += 1
-                    files_processed += 1
-                    fh.flush()
-                    if on_progress:
-                        on_progress(rows_written, files_processed, total_files, dest_path.stat().st_size)
+            writer = csv.writer(fh)
+            writer.writerow(col_names)
+            for start in range(0, total_rows, chunk_size):
+                if is_cancelled and is_cancelled():
+                    raise InterruptedError("Download cancelled by user")
+                chunk = df.iloc[start : start + chunk_size]
+                for rec in chunk.itertuples(index=False, name=None):
+                    writer.writerow([_json_safe(v) for v in rec])
+                    rows_written += 1
+                chunks_done += 1
+                fh.flush()
+                if on_progress:
+                    on_progress(rows_written, chunks_done, total_chunks, dest_path.stat().st_size)
 
         bytes_written = dest_path.stat().st_size if dest_path.exists() else 0
-        return rows_written, files_processed, bytes_written
+        if on_progress:
+            on_progress(rows_written, total_chunks, total_chunks, bytes_written)
+        return rows_written, total_chunks, bytes_written
 
 
 class DemoDeltaSharingClient:
