@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import unquote
 
 import httpx
 
@@ -237,7 +238,9 @@ class DeltaSharingClient:
                 elif isinstance(raw_file, dict) and "deltaSingleAction" in raw_file:
                     add = raw_file["deltaSingleAction"].get("add")
                     if isinstance(add, dict) and add.get("path"):
-                        files.append({"url": add["path"], "size": add.get("size")})
+                        raw_path = str(add["path"])
+                        url = raw_path if raw_path.startswith(("http://", "https://")) else unquote(raw_path)
+                        files.append({"url": url, "size": add.get("size")})
         return columns, files, version
 
     def preview_table(
