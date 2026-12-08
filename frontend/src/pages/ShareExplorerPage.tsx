@@ -201,6 +201,7 @@ export function ShareExplorerPage() {
   const {
     data: preview,
     isLoading: previewLoading,
+    error: previewError,
     refetch: refetchPreview,
   } = useQuery({
     queryKey: ["preview", selected?.share, selected?.schema, selected?.name, previewLimit],
@@ -412,6 +413,10 @@ export function ShareExplorerPage() {
               {tab === "preview" ? (
                 previewLoading ? (
                   <div style={{ padding: 20, color: "var(--color-text-muted)" }}>Loading preview...</div>
+                ) : previewError ? (
+                  <div style={{ padding: 20, color: "var(--color-danger-text)" }}>
+                    Failed to load preview: {previewError instanceof Error ? previewError.message : "Unknown error"}
+                  </div>
                 ) : !preview || preview.rows.length === 0 ? (
                   <div style={{ padding: 20, color: "var(--color-text-muted)" }}>No rows returned.</div>
                 ) : (
