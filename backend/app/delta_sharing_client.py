@@ -116,6 +116,7 @@ class DeltaSharingClient:
         self._headers = {
             "Authorization": f"Bearer {bearer_token}",
             "Accept": "application/json",
+            "delta-sharing-capabilities": "responseformat=delta;readerfeatures=deletionVectors,columnMapping",
         }
         self._timeout = timeout
 
@@ -192,7 +193,8 @@ class DeltaSharingClient:
         meta: dict[str, Any] = {}
         for entry in self._parse_ndjson(resp.text):
             if "metaData" in entry:
-                meta = entry["metaData"]
+                raw_meta = entry["metaData"]
+                meta = raw_meta.get("deltaMetadata", raw_meta) if isinstance(raw_meta, dict) else {}
         fmt = meta.get("format", {})
         return TableMetadata(
             share=share,
@@ -225,9 +227,17 @@ class DeltaSharingClient:
         files: list[dict[str, Any]] = []
         for entry in self._parse_ndjson(resp.text):
             if "metaData" in entry:
-                columns = _parse_schema_string(entry["metaData"].get("schemaString"))
+                raw_meta = entry["metaData"]
+                meta = raw_meta.get("deltaMetadata", raw_meta) if isinstance(raw_meta, dict) else {}
+                columns = _parse_schema_string(meta.get("schemaString"))
             elif "file" in entry:
-                files.append(entry["file"])
+                raw_file = entry["file"]
+                if isinstance(raw_file, dict) and "url" in raw_file:
+                    files.append(raw_file)
+                elif isinstance(raw_file, dict) and "deltaSingleAction" in raw_file:
+                    add = raw_file["deltaSingleAction"].get("add")
+                    if isinstance(add, dict) and add.get("path"):
+                        files.append({"url": add["path"], "size": add.get("size")})
         return columns, files, version
 
     def preview_table(
